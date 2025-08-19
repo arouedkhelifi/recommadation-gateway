@@ -149,6 +149,78 @@ async def upload_file(
         logger.error(f"Error processing file upload: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/history")
+async def get_history():
+    """Get analysis history from RAG service"""
+    try:
+        response = requests.get(f"{RAG_SERVICE_URL}/history", timeout=30)
+        
+        if response.status_code != 200:
+            logger.error(f"RAG service error: {response.text}")
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"RAG service error: {response.text}"
+            )
+        
+        return response.json()
+    except requests.RequestException as e:
+        logger.error(f"RAG service unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"RAG service unavailable: {str(e)}")
+
+@app.get("/history/{session_id}")
+async def get_history_item(session_id: str):
+    """Get specific history item from RAG service"""
+    try:
+        response = requests.get(f"{RAG_SERVICE_URL}/history/{session_id}", timeout=30)
+        
+        if response.status_code != 200:
+            logger.error(f"RAG service error: {response.text}")
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"RAG service error: {response.text}"
+            )
+        
+        return response.json()
+    except requests.RequestException as e:
+        logger.error(f"RAG service unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"RAG service unavailable: {str(e)}")
+
+@app.delete("/history/{session_id}")
+async def delete_history_item(session_id: str):
+    """Delete specific history item via RAG service"""
+    try:
+        response = requests.delete(f"{RAG_SERVICE_URL}/history/{session_id}", timeout=30)
+        
+        if response.status_code != 200:
+            logger.error(f"RAG service error: {response.text}")
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"RAG service error: {response.text}"
+            )
+        
+        return response.json()
+    except requests.RequestException as e:
+        logger.error(f"RAG service unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"RAG service unavailable: {str(e)}")
+
+@app.delete("/history")
+async def clear_history():
+    """Clear all history via RAG service"""
+    try:
+        response = requests.delete(f"{RAG_SERVICE_URL}/history", timeout=30)
+        
+        if response.status_code != 200:
+            logger.error(f"RAG service error: {response.text}")
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"RAG service error: {response.text}"
+            )
+        
+        return response.json()
+    except requests.RequestException as e:
+        logger.error(f"RAG service unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"RAG service unavailable: {str(e)}")
+    
 @app.get("/")
 async def root():
     """Root endpoint with API information"""
@@ -163,5 +235,6 @@ async def root():
     }
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8000))
+    # port = int(os.environ.get("PORT", 8000))
+    port = int(8000)
     uvicorn.run("app:app", host="127.0.0.1", port=port, reload=True)
