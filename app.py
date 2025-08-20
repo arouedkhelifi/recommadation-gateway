@@ -5,6 +5,13 @@ import requests
 import os
 import json
 import logging
+import tempfile
+from pathlib import Path
+
+# Configuration
+LARGE_FILE_THRESHOLD = 1000000  # 1M characters
+LARGE_FILE_TIMEOUT = 10800      # 3 hours
+NORMAL_FILE_TIMEOUT = 300       # 5 minutes
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -80,7 +87,7 @@ async def analyze_code(request: Request):
                 "filename": filename,
                 "target_language": target_language
             },
-            timeout=60  # Longer timeout for processing
+            timeout=10800  # 3 hours timeout so long-running tasks can complete
         )
         
         if response.status_code != 200:
@@ -110,29 +117,76 @@ async def upload_file(
     file: UploadFile = File(...),
     target_language: str = Form("English")
 ):
-    """Analyze code from uploaded file"""
+    """Analyze code from uploaded file with support for multiple archive types"""
+    temp_file_path = None
+    
     try:
-        # Read file content
         content = await file.read()
+        logger.info(f"Processing uploaded file: {file.filename}, size: {len(content)} bytes")
         
-        # Try to decode as UTF-8, fallback to latin-1
-        try:
-            code = content.decode("utf-8")
-        except UnicodeDecodeError:
-            code = content.decode("latin-1")
+        # Define archive extensions
+        archive_extensions = {'.zip', '.rar', '.7z', '.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz'}
         
-        logger.info(f"Processing uploaded file: {file.filename}, size: {len(code)} chars")
+        # Check if it's an archive file
+        is_archive = False
+        if file.filename:
+            file_ext = Path(file.filename).suffix.lower()
+            # Check for compound extensions like .tar.gz
+            if file.filename.endswith(('.tar.gz', '.tar.bz2', '.tar.xz')):
+                is_archive = True
+            elif file_ext in archive_extensions:
+                is_archive = True
         
-        # Forward to RAG service
-        response = requests.post(
-            f"{RAG_SERVICE_URL}/process",
-            json={
-                "code": code,
-                "filename": file.filename,
-                "target_language": target_language
-            },
-            timeout=60
-        )
+        if is_archive:
+            # Save archive file as binary
+            file_suffix = Path(file.filename).suffix if file.filename else '.zip'
+            with tempfile.NamedTemporaryFile(mode='wb', suffix=file_suffix, delete=False) as temp_file:
+                temp_file.write(content)
+                temp_file_path = temp_file.name
+            
+            logger.info(f"Archive file saved to: {temp_file_path}")
+            
+            # Always use large file processing for archives
+            response = requests.post(
+                f"{RAG_SERVICE_URL}/process-large-file",
+                json={
+                    "file_path": temp_file_path,
+                    "target_language": target_language
+                },
+                timeout=10800
+            )
+        else:
+            # Handle regular text files (existing code)
+            try:
+                code = content.decode("utf-8")
+            except UnicodeDecodeError:
+                code = content.decode("latin-1")
+            
+            file_suffix = Path(file.filename).suffix if file.filename else '.txt'
+            with tempfile.NamedTemporaryFile(mode='w', suffix=file_suffix, delete=False, encoding='utf-8') as temp_file:
+                temp_file.write(code)
+                temp_file_path = temp_file.name
+            
+            # Route based on size
+            if len(code) > LARGE_FILE_THRESHOLD:
+                response = requests.post(
+                    f"{RAG_SERVICE_URL}/process-large-file",
+                    json={
+                        "file_path": temp_file_path,
+                        "target_language": target_language
+                    },
+                    timeout=10800
+                )
+            else:
+                response = requests.post(
+                    f"{RAG_SERVICE_URL}/process",
+                    json={
+                        "code": code,
+                        "filename": file.filename,
+                        "target_language": target_language
+                    },
+                    timeout=300
+                )
         
         if response.status_code != 200:
             logger.error(f"RAG service error: {response.text}")
@@ -148,6 +202,15 @@ async def upload_file(
     except Exception as e:
         logger.error(f"Error processing file upload: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+    
+    finally:
+        # Clean up temporary file
+        if temp_file_path and os.path.exists(temp_file_path):
+            try:
+                os.unlink(temp_file_path)
+                logger.debug(f"Cleaned up temporary file: {temp_file_path}")
+            except Exception as e:
+                logger.warning(f"Failed to clean up temporary file {temp_file_path}: {e}")
 
 @app.get("/history")
 async def get_history():
@@ -237,4 +300,4 @@ async def root():
 if __name__ == "__main__":
     # port = int(os.environ.get("PORT", 8000))
     port = int(8000)
-    uvicorn.run("app:app", host="127.0.0.1", port=port, reload=True)
+    uvicorn.run("app:app", host="127.0.0.1", port=port, reload=True, timeout_keep_alive=36000)
