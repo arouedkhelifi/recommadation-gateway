@@ -1,12 +1,15 @@
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, FileResponse
 import uvicorn
 import requests
 import os
 import json
 import logging
 import tempfile
+import base64
 from pathlib import Path
+from typing import Optional, Dict, Any
 
 # Configuration
 LARGE_FILE_THRESHOLD = 1000000  # 1M characters
@@ -85,7 +88,8 @@ async def analyze_code(request: Request):
             json={
                 "code": code,
                 "filename": filename,
-                "target_language": target_language
+                "target_language": target_language,
+                "save_to_history": True  # Add this flag to indicate we want to save to history
             },
             timeout=10800  # 3 hours timeout so long-running tasks can complete
         )
@@ -97,8 +101,27 @@ async def analyze_code(request: Request):
                 detail=f"RAG service error: {response.text}"
             )
         
-        # Return the RAG service response directly
+        # Get the response data
         result = response.json()
+        
+        # Handle PDF if present
+        if result.get("pdf_base64"):
+            # Save PDF data for potential download
+            pdf_data = result.get("pdf_base64")
+            
+            # Create a temporary file for the PDF
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp.write(base64.b64decode(pdf_data))
+                pdf_path = tmp.name
+            
+            # Add the path to the result
+            result["pdf_path"] = pdf_path
+            
+            # Remove the base64 data to reduce response size
+            result.pop("pdf_base64", None)
+            
+            logger.info(f"Saved PDF to temporary file: {pdf_path}")
+        
         logger.info(f"Successfully processed request, returning result")
         return result
     
@@ -111,6 +134,25 @@ async def analyze_code(request: Request):
     except Exception as e:
         logger.error(f"Unexpected error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/download-pdf/{filename}")
+async def download_pdf(filename: str):
+    """Download a generated PDF file"""
+    try:
+        # Security check - ensure the filename is a valid temporary file
+        if not os.path.exists(filename) or not filename.endswith(".pdf"):
+            raise HTTPException(status_code=404, detail="PDF file not found")
+        
+        return FileResponse(
+            path=filename,
+            filename=f"code_analysis_{Path(filename).stem}.pdf",
+            media_type="application/pdf"
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error serving PDF file: {e}")
+        raise HTTPException(status_code=500, detail=f"Error serving PDF file: {str(e)}")
 
 @app.post("/upload")
 async def upload_file(
@@ -151,7 +193,9 @@ async def upload_file(
                 f"{RAG_SERVICE_URL}/process-large-file",
                 json={
                     "file_path": temp_file_path,
-                    "target_language": target_language
+                    "target_language": target_language,
+                    "filename": file.filename,  # Pass original filename
+                    "save_to_history": True  # Add this flag
                 },
                 timeout=10800
             )
@@ -173,7 +217,9 @@ async def upload_file(
                     f"{RAG_SERVICE_URL}/process-large-file",
                     json={
                         "file_path": temp_file_path,
-                        "target_language": target_language
+                        "target_language": target_language,
+                        "filename": file.filename,  # Pass original filename
+                        "save_to_history": True  # Add this flag
                     },
                     timeout=10800
                 )
@@ -183,7 +229,8 @@ async def upload_file(
                     json={
                         "code": code,
                         "filename": file.filename,
-                        "target_language": target_language
+                        "target_language": target_language,
+                        "save_to_history": True  # Add this flag
                     },
                     timeout=300
                 )
@@ -195,7 +242,27 @@ async def upload_file(
                 detail=f"RAG service error: {response.text}"
             )
         
+        # Get the response data
         result = response.json()
+        
+        # Handle PDF if present
+        if result.get("pdf_base64"):
+            # Save PDF data for potential download
+            pdf_data = result.get("pdf_base64")
+            
+            # Create a temporary file for the PDF
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp.write(base64.b64decode(pdf_data))
+                pdf_path = tmp.name
+            
+            # Add the path to the result
+            result["pdf_path"] = pdf_path
+            
+            # Remove the base64 data to reduce response size
+            result.pop("pdf_base64", None)
+            
+            logger.info(f"Saved PDF to temporary file: {pdf_path}")
+        
         logger.info(f"Successfully processed file upload, returning result")
         return result
     
@@ -212,6 +279,8 @@ async def upload_file(
             except Exception as e:
                 logger.warning(f"Failed to clean up temporary file {temp_file_path}: {e}")
 
+# Enhanced history endpoints with better error handling and logging
+
 @app.get("/history")
 async def get_history():
     """Get analysis history from RAG service"""
@@ -225,7 +294,33 @@ async def get_history():
                 detail=f"RAG service error: {response.text}"
             )
         
-        return response.json()
+        result = response.json()
+        logger.info(f"Retrieved {len(result.get('history', []))} history items")
+        return result
+    except requests.RequestException as e:
+        logger.error(f"RAG service unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"RAG service unavailable: {str(e)}")
+
+@app.get("/history/search")
+async def search_history(query: str = ""):
+    """Search history items"""
+    try:
+        response = requests.get(
+            f"{RAG_SERVICE_URL}/history/search", 
+            params={"query": query},
+            timeout=30
+        )
+        
+        if response.status_code != 200:
+            logger.error(f"RAG service error: {response.text}")
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"RAG service error: {response.text}"
+            )
+        
+        result = response.json()
+        logger.info(f"Search for '{query}' returned {len(result.get('results', []))} results")
+        return result
     except requests.RequestException as e:
         logger.error(f"RAG service unavailable: {str(e)}")
         raise HTTPException(status_code=503, detail=f"RAG service unavailable: {str(e)}")
@@ -243,6 +338,7 @@ async def get_history_item(session_id: str):
                 detail=f"RAG service error: {response.text}"
             )
         
+        logger.info(f"Retrieved history item: {session_id}")
         return response.json()
     except requests.RequestException as e:
         logger.error(f"RAG service unavailable: {str(e)}")
@@ -261,6 +357,7 @@ async def delete_history_item(session_id: str):
                 detail=f"RAG service error: {response.text}"
             )
         
+        logger.info(f"Deleted history item: {session_id}")
         return response.json()
     except requests.RequestException as e:
         logger.error(f"RAG service unavailable: {str(e)}")
@@ -279,6 +376,7 @@ async def clear_history():
                 detail=f"RAG service error: {response.text}"
             )
         
+        logger.info("Cleared all history")
         return response.json()
     except requests.RequestException as e:
         logger.error(f"RAG service unavailable: {str(e)}")
@@ -292,10 +390,42 @@ async def root():
         "endpoints": {
             "analyze": "POST /analyze - Analyze code via JSON",
             "upload": "POST /upload - Analyze code via file upload",
-            "health": "GET /health - Check API health"
+            "download-pdf": "GET /download-pdf/{filename} - Download generated PDF",
+            "health": "GET /health - Check API health",
+            "history": "GET /history - Get analysis history",
+             "history/search": "GET /history/search - Search history",
+            "history/{id}": "GET /history/{id} - Get specific history item",
+            "history/{id}": "DELETE /history/{id} - Delete history item",
+            "history": "DELETE /history - Clear all history"
         },
         "documentation": "/docs"
     }
+
+# Cleanup endpoint to remove temporary PDF files
+@app.delete("/cleanup")
+async def cleanup_temp_files():
+    """Clean up temporary PDF files"""
+    try:
+        # Get all temporary PDF files
+        temp_dir = tempfile.gettempdir()
+        pdf_files = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) 
+                    if f.endswith('.pdf') and os.path.isfile(os.path.join(temp_dir, f))]
+        
+        # Delete files
+        deleted_count = 0
+        for pdf_file in pdf_files:
+            try:
+                os.unlink(pdf_file)
+                deleted_count += 1
+            except Exception as e:
+                logger.warning(f"Failed to delete {pdf_file}: {e}")
+        
+        logger.info(f"Cleaned up {deleted_count} temporary PDF files")
+        return {"success": True, "deleted_files": deleted_count}
+    
+    except Exception as e:
+        logger.error(f"Error cleaning up temporary files: {e}")
+        raise HTTPException(status_code=500, detail=f"Error cleaning up temporary files: {str(e)}")
 
 if __name__ == "__main__":
     # port = int(os.environ.get("PORT", 8000))
